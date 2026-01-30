@@ -30,6 +30,35 @@ function getQueryParam(value: string | string[] | undefined): string | undefined
   return value;
 }
 
+function normalizeQuery(input: string) {
+  return input.trim().replace(/\s+/g, " ");
+}
+
+function escapeRegex(input: string) {
+  return input.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function buildExactRegex(term: string) {
+  const escaped = escapeRegex(term);
+  const termPattern = escaped.replace(/\s+/g, "\\s+");
+  return new RegExp(
+    `(?:^|[^\\p{L}\\p{N}])(${termPattern})(?:$|[^\\p{L}\\p{N}])`,
+    "iu"
+  );
+}
+
+function makeSnippet(text: string, exactRegex: RegExp) {
+  const match = exactRegex.exec(text);
+  if (!match) {
+    return text.slice(0, 180);
+  }
+  const term = match[1] ?? "";
+  const termIndex = match.index + match[0].indexOf(term);
+  const start = Math.max(0, termIndex - 80);
+  const end = Math.min(text.length, termIndex + term.length + 80);
+  return text.slice(start, end);
+}
+
 export default async function handler(
   req: NextApiRequest,
   res: NextApiResponse<SearchResponse>
@@ -40,11 +69,13 @@ export default async function handler(
   }
 
   const rawQuery = getQueryParam(req.query.q) ?? "";
-  const q = rawQuery.trim();
+  const q = normalizeQuery(rawQuery);
 
   if (q.length < 2) {
     return res.status(200).json({ hits: [] });
   }
+
+  const exactRegex = buildExactRegex(q);
 
   const rawPage = Number(getQueryParam(req.query.page) ?? 1);
   const rawPerPage = Number(getQueryParam(req.query.perPage) ?? 10);
@@ -66,39 +97,61 @@ export default async function handler(
         query_by_weights: "4,10",
         per_page: perPage,
         page,
-        num_typos: 2,
+        num_typos: 0,
+        typo_tokens_threshold: 0,
+        drop_tokens_threshold: 0,
+        prefix: false,
+        infix: "off,off",
+        enable_synonyms: false,
+        prioritize_exact_match: true,
+        text_match_type: "max_weight",
         highlight_full_fields: "text",
         snippet_threshold: 30,
         exhaustive_search: true,
       });
 
-    const hits: SearchHit[] = (searchResult.hits ?? []).map((hit: any) => {
-      const document = hit.document ?? {};
-      const highlights = hit.highlights ?? [];
-      const textHighlight = highlights.find(
-        (highlight: any) => highlight.field === "text"
-      );
-      const snippets = Array.isArray(textHighlight?.snippets)
-        ? textHighlight.snippets
-        : [];
+    const hits: SearchHit[] = (searchResult.hits ?? [])
+      .filter((hit: any) => {
+        const document = hit.document ?? {};
+        const textMatch =
+          typeof document.text === "string" && exactRegex.test(document.text);
+        const titleMatch =
+          typeof document.title === "string" && exactRegex.test(document.title);
+        return textMatch || titleMatch;
+      })
+      .map((hit: any) => {
+        const document = hit.document ?? {};
+        const snippet =
+          typeof document.text === "string"
+            ? makeSnippet(document.text, exactRegex)
+            : "";
 
-      const snippetFromHighlight = snippets.length
-        ? snippets.join(" ... ")
-        : "";
-      const fallbackSnippet =
-        typeof document.text === "string" ? document.text.slice(0, 180) : "";
+        return {
+          id: document.id ?? "",
+          docId: document.docId ?? "",
+          title: document.title ?? "",
+          page: Number(document.page ?? 0),
+          url: document.url ?? "",
+          snippet,
+          score: hit.text_match ?? hit.text_match_score,
+        };
+      });
 
-      const snippet = snippetFromHighlight || fallbackSnippet;
+    const docOrder = new Map<string, number>();
+    let order = 0;
+    for (const hit of hits) {
+      if (!docOrder.has(hit.docId)) {
+        docOrder.set(hit.docId, order);
+        order += 1;
+      }
+    }
 
-      return {
-        id: document.id ?? "",
-        docId: document.docId ?? "",
-        title: document.title ?? "",
-        page: Number(document.page ?? 0),
-        url: document.url ?? "",
-        snippet,
-        score: hit.text_match ?? hit.text_match_score,
-      };
+    hits.sort((a, b) => {
+      const orderA = docOrder.get(a.docId) ?? 0;
+      const orderB = docOrder.get(b.docId) ?? 0;
+      if (orderA !== orderB) return orderA - orderB;
+      if (a.page !== b.page) return a.page - b.page;
+      return a.id.localeCompare(b.id);
     });
 
     return res.status(200).json({ hits, page, perPage });

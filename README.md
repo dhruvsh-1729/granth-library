@@ -34,3 +34,12 @@ npm run worker
 
 3) Visit `http://localhost:3000/pdfupload` and upload a Gujarati PDF.
 4) Watch progress update; when done, search at `/`.
+
+Search results open in a local PDF.js viewer with the matched term highlighted.
+
+### Large PDF splitting
+
+If a PDF exceeds `PDF_SPLIT_THRESHOLD_MB` (default 20MB), the worker splits it into
+10-page chunks and prepends the original cover page to each chunk before uploading
+them to UploadThing and queueing them for OCR. Adjust `PDF_SPLIT_THRESHOLD_MB` or
+`PDF_SPLIT_PAGES` in `.env.local` if you need different behavior.

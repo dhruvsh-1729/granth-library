@@ -63,38 +63,42 @@ export default function PdfUploadPage() {
   }, []);
 
   async function handleUploadComplete(files: UploadFile[]) {
-    const file = files[0];
-    if (!file) return;
+    if (!files.length) return;
 
-    setUploadMessage("Creating job...");
+    setUploadMessage(`Creating ${files.length} job(s)...`);
 
-    const url = file.ufsUrl ?? file.url;
-    if (!url) {
-      setUploadMessage("Upload succeeded but URL missing.");
-      return;
-    }
-
-    const title = file.name.replace(/\.[^/.]+$/, "");
-
-    try {
-      const response = await fetch("/api/pdfs/create", {
-        method: "POST",
-        headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({
-          title,
-          originalFileName: file.name,
-          uploadthingUrl: url,
-          uploadthingKey: file.key,
-        }),
-      });
-      const data = (await response.json()) as { ok: boolean; error?: string };
-      if (!response.ok || !data.ok) {
-        throw new Error(data.error ?? "Failed to create job");
+    let successCount = 0;
+    for (const file of files) {
+      const url = file.ufsUrl ?? file.url;
+      if (!url) {
+        continue;
       }
-      setUploadMessage("Queued for processing.");
-    } catch (err) {
-      setUploadMessage(err instanceof Error ? err.message : "Failed to create job");
+
+      const title = file.name.replace(/\.[^/.]+$/, "");
+
+      try {
+        const response = await fetch("/api/pdfs/create", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            title,
+            originalFileName: file.name,
+            uploadthingUrl: url,
+            uploadthingKey: file.key,
+          }),
+        });
+        const data = (await response.json()) as { ok: boolean; error?: string };
+        if (!response.ok || !data.ok) {
+          throw new Error(data.error ?? "Failed to create job");
+        }
+        successCount += 1;
+      } catch (err) {
+        setUploadMessage(err instanceof Error ? err.message : "Failed to create job");
+        return;
+      }
     }
+
+    setUploadMessage(`Queued ${successCount} file(s) for processing.`);
   }
 
   return (

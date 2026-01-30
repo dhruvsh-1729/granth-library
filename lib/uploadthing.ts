@@ -6,7 +6,7 @@ export const uploadRouter = {
   pdfUploader: f({
     pdf: {
       maxFileSize: "32MB",
-      maxFileCount: 1,
+      maxFileCount: 10,
     },
   }).onUploadComplete(async () => {
     return {};

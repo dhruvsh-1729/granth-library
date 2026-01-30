@@ -8,33 +8,43 @@ import path from "node:path";
 import { pipeline } from "node:stream/promises";
 import { Readable } from "node:stream";
 
-import { MongoClient, ObjectId } from "mongodb";
+import { MongoClient, ObjectId, type Collection } from "mongodb";
 import Typesense from "typesense";
+import { UTApi, UTFile } from "uploadthing/server";
 
 dotenv.config({ path: ".env.local" });
 dotenv.config();
 
-const mongoUri = process.env.MONGODB_URI;
-const typesenseHost = process.env.TYPESENSE_HOST;
+function requireEnv(value: string | undefined, name: string) {
+  if (!value) {
+    throw new Error(`${name} is required`);
+  }
+  return value;
+}
+
+const mongoUri = requireEnv(process.env.MONGODB_URI, "MONGODB_URI");
+const typesenseHost = requireEnv(process.env.TYPESENSE_HOST, "TYPESENSE_HOST");
 const typesensePortRaw = Number(process.env.TYPESENSE_PORT ?? 8108);
 const typesensePort = Number.isFinite(typesensePortRaw) ? typesensePortRaw : 8108;
 const typesenseProtocol = process.env.TYPESENSE_PROTOCOL ?? "http";
-const typesenseApiKey = process.env.TYPESENSE_API_KEY;
+const typesenseApiKey = requireEnv(
+  process.env.TYPESENSE_API_KEY,
+  "TYPESENSE_API_KEY"
+);
 const tessLang = process.env.TESS_LANG ?? "guj";
 const pollIntervalRaw = Number(process.env.JOB_POLL_INTERVAL_MS ?? 1500);
 const staleRaw = Number(process.env.JOB_STALE_MS ?? 600000);
 const pollIntervalMs = Number.isFinite(pollIntervalRaw) ? pollIntervalRaw : 1500;
 const staleMs = Number.isFinite(staleRaw) ? staleRaw : 600000;
-
-if (!mongoUri) {
-  throw new Error("MONGODB_URI is required");
-}
-if (!typesenseHost) {
-  throw new Error("TYPESENSE_HOST is required");
-}
-if (!typesenseApiKey) {
-  throw new Error("TYPESENSE_API_KEY is required");
-}
+const splitPagesRaw = Number(process.env.PDF_SPLIT_PAGES ?? 10);
+const splitPages = Number.isFinite(splitPagesRaw) && splitPagesRaw > 0
+  ? Math.floor(splitPagesRaw)
+  : 10;
+const splitThresholdMbRaw = Number(process.env.PDF_SPLIT_THRESHOLD_MB ?? 20);
+const splitThresholdBytes =
+  Number.isFinite(splitThresholdMbRaw) && splitThresholdMbRaw > 0
+    ? Math.floor(splitThresholdMbRaw * 1024 * 1024)
+    : Number.POSITIVE_INFINITY;
 
 const PDF_DOCS_COLLECTION = "pdf_docs";
 const PDF_JOBS_COLLECTION = "pdf_jobs";
@@ -102,17 +112,18 @@ function getPageCount(pdfPath: string): number {
   return Number(match[1]);
 }
 
-function renderPagePng(pdfPath: string, page: number, outPrefix: string) {
+function renderPagePng(pdfPath: string, page: number, outBasePath: string) {
   runCommand("pdftoppm", [
     "-png",
     "-f",
     String(page),
     "-l",
     String(page),
+    "-singlefile",
     pdfPath,
-    outPrefix,
+    outBasePath,
   ]);
-  return `${outPrefix}-${page}.png`;
+  return `${outBasePath}.png`;
 }
 
 function ocrImageToText(imagePath: string, lang: string) {
@@ -132,6 +143,143 @@ function ocrImageToText(imagePath: string, lang: string) {
 
 function normalizeText(text: string) {
   return text.normalize("NFC").replace(/\s+/g, " ").trim();
+}
+
+function getPartIndex(doc: PdfDoc) {
+  const nameMatch = doc.originalFileName.match(/_part_(\d+)\.pdf$/i);
+  if (nameMatch) {
+    return Number(nameMatch[1]);
+  }
+  const titleMatch = doc.title.match(/\(Part\s+(\d+)\)/i);
+  if (titleMatch) {
+    return Number(titleMatch[1]);
+  }
+  return null;
+}
+
+function isSplitPart(doc: PdfDoc) {
+  const partIndex = getPartIndex(doc);
+  return Number.isFinite(partIndex) && (partIndex ?? 0) > 0;
+}
+
+async function uploadPdfToUploadThing(
+  utapi: UTApi,
+  filePath: string,
+  fileName: string
+) {
+  const buffer = await fs.readFile(filePath);
+  const utFile = new UTFile([buffer], fileName, { type: "application/pdf" });
+  const result = await utapi.uploadFiles(utFile);
+  if (Array.isArray(result)) {
+    throw new Error("Unexpected UploadThing response shape");
+  }
+  if (result.error) {
+    throw new Error(result.error.message ?? "UploadThing upload failed");
+  }
+  const data = result.data;
+  const url = data.ufsUrl ?? data.url;
+  if (!url) {
+    throw new Error("UploadThing upload missing URL");
+  }
+  return { url, key: data.key };
+}
+
+function buildPartFileName(originalFileName: string, part: number) {
+  const base = originalFileName.replace(/\.pdf$/i, "");
+  return `${base}_part_${part}.pdf`;
+}
+
+async function splitAndEnqueue(
+  doc: PdfDoc,
+  pdfPath: string,
+  totalPages: number,
+  workDir: string,
+  docs: Collection<PdfDoc>,
+  jobs: Collection<PdfJob>
+) {
+  const uploadthingToken = requireEnv(
+    process.env.UPLOADTHING_TOKEN,
+    "UPLOADTHING_TOKEN"
+  );
+  const utapi = new UTApi({ token: uploadthingToken });
+
+  const pagesDir = path.join(workDir, "pages");
+  const chunksDir = path.join(workDir, "chunks");
+  await fs.mkdir(pagesDir, { recursive: true });
+  await fs.mkdir(chunksDir, { recursive: true });
+
+  runCommand("pdfseparate", [
+    "-f",
+    "1",
+    "-l",
+    String(totalPages),
+    pdfPath,
+    path.join(pagesDir, "page-%d.pdf"),
+  ]);
+
+  const coverPath = path.join(pagesDir, "page-1.pdf");
+  const now = new Date();
+  const docsToInsert: PdfDoc[] = [];
+  const jobsToInsert: PdfJob[] = [];
+
+  let part = 1;
+  for (let start = 1; start <= totalPages; start += splitPages) {
+    const end = Math.min(totalPages, start + splitPages - 1);
+    const chunkFileName = buildPartFileName(doc.originalFileName, part);
+    const chunkPath = path.join(chunksDir, `chunk-${part}.pdf`);
+
+    const pagePaths: string[] = [];
+    if (start === 1) {
+      for (let page = 2; page <= end; page += 1) {
+        pagePaths.push(path.join(pagesDir, `page-${page}.pdf`));
+      }
+    } else {
+      for (let page = start; page <= end; page += 1) {
+        pagePaths.push(path.join(pagesDir, `page-${page}.pdf`));
+      }
+    }
+
+    runCommand("pdfunite", [coverPath, ...pagePaths, chunkPath]);
+
+    const uploaded = await uploadPdfToUploadThing(utapi, chunkPath, chunkFileName);
+
+    const docId = new ObjectId();
+    const partTitle = `${doc.title} (Part ${part})`;
+    docsToInsert.push({
+      _id: docId,
+      title: partTitle,
+      originalFileName: chunkFileName,
+      uploadthingUrl: uploaded.url,
+      uploadthingKey: uploaded.key,
+      status: "queued",
+      totalPages: 0,
+      processedPages: 0,
+      progress: 0,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    jobsToInsert.push({
+      _id: new ObjectId(),
+      docId,
+      status: "queued",
+      attempts: 0,
+      maxAttempts: 3,
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    part += 1;
+  }
+
+  if (docsToInsert.length) {
+    await docs.insertMany(docsToInsert);
+  }
+  if (jobsToInsert.length) {
+    await jobs.insertMany(jobsToInsert);
+  }
+
+  return docsToInsert.length;
 }
 
 async function main() {
@@ -160,7 +308,7 @@ async function main() {
     const now = new Date();
     const staleBefore = new Date(Date.now() - staleMs);
 
-    const jobResult = await jobs.findOneAndUpdate(
+    const job = await jobs.findOneAndUpdate(
       {
         $expr: { $lt: ["$attempts", "$maxAttempts"] },
         $or: [
@@ -182,8 +330,6 @@ async function main() {
       },
       { sort: { createdAt: 1 }, returnDocument: "after" }
     );
-
-    const job = jobResult.value;
 
     if (!job) {
       await sleep(pollIntervalMs);
@@ -221,6 +367,7 @@ async function main() {
       await downloadPdf(doc.uploadthingUrl, pdfPath);
 
       const totalPages = getPageCount(pdfPath);
+      const fileStat = await fs.stat(pdfPath);
       await docs.updateOne(
         { _id: doc._id },
         {
@@ -233,11 +380,56 @@ async function main() {
         }
       );
 
-      let processedPages = 0;
-      const prefix = path.join(workDir, "page");
+      const shouldSplit =
+        !isSplitPart(doc) &&
+        totalPages > splitPages &&
+        fileStat.size >= splitThresholdBytes;
 
+      if (shouldSplit) {
+        await splitAndEnqueue(
+          doc,
+          pdfPath,
+          totalPages,
+          workDir,
+          docs,
+          jobs
+        );
+
+        await docs.updateOne(
+          { _id: doc._id },
+          {
+            $set: {
+              status: "done",
+              processedPages: totalPages,
+              progress: 100,
+              updatedAt: new Date(),
+            },
+            $unset: { error: "" },
+          }
+        );
+
+        await jobs.updateOne(
+          { _id: job._id },
+          {
+            $set: {
+              status: "done",
+              updatedAt: new Date(),
+            },
+            $unset: { lockedAt: "", lockedBy: "", lastError: "" },
+          }
+        );
+
+        continue;
+      }
+
+      const partIndex = getPartIndex(doc);
+      let processedPages = 0;
       for (let page = 1; page <= totalPages; page += 1) {
-        const imagePath = renderPagePng(pdfPath, page, prefix);
+        if (partIndex && partIndex > 1 && page === 1) {
+          continue;
+        }
+        const imageBase = path.join(workDir, `page-${page}`);
+        const imagePath = renderPagePng(pdfPath, page, imageBase);
         const rawText = ocrImageToText(imagePath, tessLang);
         const text = normalizeText(rawText);
 

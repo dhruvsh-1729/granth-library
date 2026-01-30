@@ -23,9 +23,10 @@ export default function Home() {
   const [loading, setLoading] = useState(false);
   const [error, setError] = useState<string | null>(null);
   const [setupMessage, setSetupMessage] = useState<string | null>(null);
+  const searchTerm = query.trim().replace(/\s+/g, " ");
 
   useEffect(() => {
-    const trimmed = query.trim();
+    const trimmed = query.trim().replace(/\s+/g, " ");
 
     if (trimmed.length < 2) {
       setResults([]);
@@ -36,8 +37,8 @@ export default function Home() {
 
     const controller = new AbortController();
     const handle = setTimeout(async () => {
-      setLoading(true);
-      setError(null);
+        setLoading(true);
+        setError(null);
 
       try {
         const response = await fetch(
@@ -81,7 +82,7 @@ export default function Home() {
     }
   }
 
-  const showEmpty = query.trim().length >= 2 && !loading && results.length === 0;
+  const showEmpty = searchTerm.length >= 2 && !loading && results.length === 0;
 
   return (
     <div className="page">
@@ -117,14 +118,14 @@ export default function Home() {
                 <span className="meta">Page: {hit.page}</span>
               </div>
               <p className="snippet">{hit.snippet}</p>
-              <a
+                <a
                 className="link"
                 href={`${hit.url}#page=${hit.page}`}
                 target="_blank"
                 rel="noreferrer"
-              >
-                Open
-              </a>
+                >
+                Open PDF (Page {hit.page})
+                </a>
             </li>
           ))}
         </ul>
